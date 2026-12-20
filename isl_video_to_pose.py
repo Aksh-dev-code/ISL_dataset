@@ -17,6 +17,8 @@ Output:
 
 Pose extraction is delegated to the official pose-format CLI:
     video_to_pose --format mediapipe -i INPUT -o OUTPUT
+
+    terminal --> pip install -U "pose-format[mediapipe]" opencv-python pandas
 """
 
 from __future__ import annotations
