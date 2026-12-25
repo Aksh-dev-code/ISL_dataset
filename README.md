@@ -57,7 +57,7 @@ ISL_Pose_Project/
 
 ### Prerequisites
 
-- Python 3.10 or a compatible supported Python version.
+- Python 3.10 – 3.12 (mediapipe 0.10.21 does not support Python 3.13 or newer).
 - VS Code or another Python IDE.
 - Git (optional).
 - A Hugging Face account.

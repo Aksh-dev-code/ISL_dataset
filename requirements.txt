@@ -1,0 +1,15 @@
+# Requires Python 3.9 - 3.12 (mediapipe 0.10.21 has no wheels for 3.13+).
+#
+# Versions are pinned on purpose:
+# - mediapipe 0.10.22+ / 1.x dropped the legacy `mediapipe.python.solutions`
+#   API that pose-format's `video_to_pose` depends on.
+# - pose-format 0.11+ fails to start (missing `simple_video_utils.metadata`).
+
+# isl_video_to_pose.py -> provides the `video_to_pose` CLI
+pose-format==0.10.5
+mediapipe==0.10.21
+opencv-python==4.11.0.86
+numpy==1.26.4
+
+# upload_dataset.py
+huggingface_hub==2.8.0
