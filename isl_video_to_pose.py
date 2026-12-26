@@ -31,9 +31,24 @@ import sys
 from pathlib import Path
 
 import cv2
+from pose_format import Pose
 
 
 VIDEO_EXTENSIONS = {".mp4", ".mov", ".avi", ".mkv", ".webm"}
+
+# Higher-accuracy MediaPipe Holistic model (default is model_complexity=1).
+HOLISTIC_CONFIG = "model_complexity=2"
+
+# POSE_WORLD_LANDMARKS stores the same body in metres centred on the hips, so
+# viewers draw it as a second, distorted skeleton in the top-left corner.
+DROP_COMPONENTS = ["POSE_WORLD_LANDMARKS"]
+
+# Legs are cut off by the frame, so MediaPipe only guesses these points.
+HIDDEN_BODY_POINTS = [
+    f"{side}_{name}"
+    for side in ("LEFT", "RIGHT")
+    for name in ("KNEE", "ANKLE", "HEEL", "FOOT_INDEX")
+]
 
 
 def get_video_metadata(video_path: Path) -> tuple[float, float]:
@@ -55,6 +70,7 @@ def extract_pose(video_path: Path, pose_path: Path) -> None:
     command = [
         "video_to_pose",
         "--format", "mediapipe",
+        "--additional-config", HOLISTIC_CONFIG,
         "-i", str(video_path),
         "-o", str(pose_path),
     ]
@@ -72,6 +88,26 @@ def extract_pose(video_path: Path, pose_path: Path) -> None:
 
     if not pose_path.exists() or pose_path.stat().st_size == 0:
         raise RuntimeError("Pose extraction finished but no .pose file was created.")
+
+
+def clean_pose(pose_path: Path) -> None:
+    """Keep a single in-frame skeleton: drop world landmarks and hide legs."""
+    pose = Pose.read(pose_path.read_bytes())
+
+    names = {component.name for component in pose.header.components}
+    to_drop = [name for name in DROP_COMPONENTS if name in names]
+    if to_drop:
+        pose = pose.remove_components(to_drop)
+
+    indices = [
+        pose.header._get_point_index("POSE_LANDMARKS", point)
+        for point in HIDDEN_BODY_POINTS
+    ]
+    pose.body.data[:, :, indices, :] = 0
+    pose.body.confidence[:, :, indices] = 0
+
+    with pose_path.open("wb") as f:
+        pose.write(f)
 
 
 def main() -> int:
@@ -176,6 +212,7 @@ def main() -> int:
                 extract_pose(video_path, pose_path)
             else:
                 print(f"[SKIP] Pose already exists: {pose_path.name}")
+            clean_pose(pose_path)
 
             output_rows.append({
                 "uid": uid,

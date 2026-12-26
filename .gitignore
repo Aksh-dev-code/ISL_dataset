@@ -1,2 +1,7 @@
 env/
 videos/
+.env
+ISL_Dataset/
+__pycache__/
+*.csv
+
