@@ -1,251 +1,178 @@
 """
-iSign-style sign-language dataset from already-trimmed video clips.
+Turn sign language videos into pose files using MMPose RTMW (via rtmlib).
 
-Input CSV (annotations.csv):
-    video_file,text
-    videos/clip_001.mp4,Hello how are you?
-    videos/clip_002.mp4,Thank you
+Reads   ISL_Dataset/videos/            (subfolders included)
+Writes  ISL_Dataset/poses/ID.pose      pixel keypoints + confidence
+        ISL_Dataset/landmarks/ID.npy   (frames, 399) normalized model input
+        ISL_Dataset/dataset.csv        id, text, video, pose, landmarks, frames
 
-Each row should represent ONE annotated clip. If a long recording contains
-multiple sentences, trim it into sentence-level clips before running this
-script, or add a timestamp-based segmentation stage.
 
-Output:
-    output/
-      poses/<uid>.pose
-      dataset.csv
+Install: pip install -U rtmlib pose-format onnxruntime opencv-python numpy
+Run:     python video_to_pose.py
+         python video_to_pose.py --device cuda      (NVIDIA GPU)
+         python video_to_pose.py --overwrite        (redo existing files)
 
-Pose extraction is delegated to the official pose-format CLI:
-    video_to_pose --format mediapipe -i INPUT -o OUTPUT
+Run it (put the script in E:\ISL_dataset, beside the ISL_Dataset folder):
 
-    terminal --> pip install -U "pose-format[mediapipe]" opencv-python pandas
+E:\ISL_dataset
+pip install -U rtmlib pose-format onnxruntime opencv-python numpy
+python video_to_pose.py
 """
-
-from __future__ import annotations
-
 import argparse
 import csv
-import shutil
-import subprocess
-import sys
+import os
 from pathlib import Path
 
 import cv2
+import numpy as np
 from pose_format import Pose
+from pose_format.numpy import NumPyPoseBody
+from pose_format.pose_header import (PoseHeader, PoseHeaderComponent,
+                                     PoseHeaderDimensions)
+from rtmlib import Wholebody
+
+ROOT = Path(__file__).parent / "ISL_Dataset"
+EXTENSIONS = {".mp4", ".mkv", ".avi", ".mov", ".wmv", ".flv",
+              ".webm", ".m4v", ".mpg", ".mpeg", ".3gp"}
+
+# COCO-WholeBody order of the 133 keypoints
+PARTS = [("body", 17), ("feet", 6), ("face", 68),
+         ("left_hand", 21), ("right_hand", 21)]
+BODY_LIMBS = [(5, 6), (5, 7), (7, 9), (6, 8), (8, 10),
+              (5, 11), (6, 12), (11, 12)]
+# Each finger is a chain of 4 points starting at the wrist (point 0)
+HAND_LIMBS = [(0 if i % 4 == 0 else i, i + 1) for i in range(20)]
 
 
-VIDEO_EXTENSIONS = {".mp4", ".mov", ".avi", ".mkv", ".webm"}
-
-# Higher-accuracy MediaPipe Holistic model (default is model_complexity=1).
-HOLISTIC_CONFIG = "model_complexity=2"
-
-# POSE_WORLD_LANDMARKS stores the same body in metres centred on the hips, so
-# viewers draw it as a second, distorted skeleton in the top-left corner.
-DROP_COMPONENTS = ["POSE_WORLD_LANDMARKS"]
-
-# Legs are cut off by the frame, so MediaPipe only guesses these points.
-HIDDEN_BODY_POINTS = [
-    f"{side}_{name}"
-    for side in ("LEFT", "RIGHT")
-    for name in ("KNEE", "ANKLE", "HEEL", "FOOT_INDEX")
-]
+def make_header(width, height):
+    components = []
+    for name, count in PARTS:
+        limbs = BODY_LIMBS if name == "body" else HAND_LIMBS if "hand" in name else []
+        components.append(PoseHeaderComponent(
+            name=name, points=[f"{name}_{i}" for i in range(count)],
+            limbs=limbs, colors=[(0, 255, 0)], point_format="XYC"))
+    return PoseHeader(version=0.2,
+                      dimensions=PoseHeaderDimensions(width=width, height=height),
+                      components=components)
 
 
-def get_video_metadata(video_path: Path) -> tuple[float, float]:
-    """Return (fps, duration_seconds)."""
-    cap = cv2.VideoCapture(str(video_path))
-    if not cap.isOpened():
-        raise RuntimeError(f"OpenCV could not open video: {video_path}")
-
-    fps = float(cap.get(cv2.CAP_PROP_FPS) or 0.0)
-    frame_count = float(cap.get(cv2.CAP_PROP_FRAME_COUNT) or 0.0)
-    cap.release()
-
-    duration = frame_count / fps if fps > 0 else 0.0
-    return fps, duration
-
-
-def extract_pose(video_path: Path, pose_path: Path) -> None:
-    """Run pose-format's MediaPipe video-to-pose command."""
-    command = [
-        "video_to_pose",
-        "--format", "mediapipe",
-        "--additional-config", HOLISTIC_CONFIG,
-        "-i", str(video_path),
-        "-o", str(pose_path),
-    ]
-
-    result = subprocess.run(
-        command,
-        capture_output=True,
-        text=True,
-        check=False,
-    )
-
-    if result.returncode != 0:
-        details = (result.stderr or result.stdout).strip()
-        raise RuntimeError(details or f"video_to_pose exited with {result.returncode}")
-
-    if not pose_path.exists() or pose_path.stat().st_size == 0:
-        raise RuntimeError("Pose extraction finished but no .pose file was created.")
+def extract(video_path, model):
+    """Return keypoints (frames, 133, 2), confidence (frames, 133), fps, size."""
+    capture = cv2.VideoCapture(str(video_path))
+    fps = capture.get(cv2.CAP_PROP_FPS) or 25.0
+    points, scores, size = [], [], None
+    while True:
+        ok, frame = capture.read()
+        if not ok:
+            break
+        size = (frame.shape[1], frame.shape[0])
+        kpts, conf = model(frame)
+        if len(kpts):
+            # If several people are visible, keep the largest one (the signer)
+            signer = int(np.argmax([np.prod(np.ptp(p[:17], axis=0)) for p in kpts]))
+            points.append(kpts[signer])
+            scores.append(np.clip(conf[signer], 0, 1))
+        else:
+            points.append(np.zeros((133, 2)))
+            scores.append(np.zeros(133))
+    capture.release()
+    if not points:
+        raise ValueError("could not read any frames")
+    return (np.array(points, np.float32), np.array(scores, np.float32),
+            float(fps), size)
 
 
-def clean_pose(pose_path: Path) -> None:
-    """Keep a single in-frame skeleton: drop world landmarks and hide legs."""
-    pose = Pose.read(pose_path.read_bytes())
-
-    names = {component.name for component in pose.header.components}
-    to_drop = [name for name in DROP_COMPONENTS if name in names]
-    if to_drop:
-        pose = pose.remove_components(to_drop)
-
-    indices = [
-        pose.header._get_point_index("POSE_LANDMARKS", point)
-        for point in HIDDEN_BODY_POINTS
-    ]
-    pose.body.data[:, :, indices, :] = 0
-    pose.body.confidence[:, :, indices] = 0
-
-    with pose_path.open("wb") as f:
-        pose.write(f)
+def normalize(points, conf, threshold=0.3):
+    """Centre on the shoulders and scale by shoulder width."""
+    visible = (conf[:, 5] > threshold) & (conf[:, 6] > threshold)
+    if not visible.any():
+        raise ValueError("shoulders not visible, so cannot normalize")
+    left, right = points[visible, 5], points[visible, 6]
+    centre = np.median((left + right) / 2, axis=0)
+    width = np.median(np.linalg.norm(left - right, axis=1))
+    xy = (points - centre) / max(float(width), 1.0)
+    xy[conf < threshold] = 0
+    features = np.concatenate([xy, conf[..., None]], axis=2)
+    return features.reshape(len(points), -1).astype(np.float32)
 
 
-def main() -> int:
-    parser = argparse.ArgumentParser(
-        description="Convert annotated sign-language clips into .pose files and a CSV."
-    )
-    parser.add_argument(
-        "--annotations",
-        type=Path,
-        default=Path("annotations.csv"),
-        help="CSV containing video_file and text columns.",
-    )
-    parser.add_argument(
-        "--output",
-        type=Path,
-        default=Path("ISL_Dataset"),
-        help="Output dataset directory.",
-    )
-    parser.add_argument(
-        "--split",
-        choices=["train", "dev", "test", "unspecified"],
-        default="unspecified",
-        help="Dataset split label to write into the metadata CSV.",
-    )
-    parser.add_argument(
-        "--overwrite",
-        action="store_true",
-        help="Re-extract pose files even if they already exist.",
-    )
+def read_csv(path):
+    if not path.is_file():
+        return []
+    with open(path, newline="", encoding="utf-8-sig") as f:
+        return list(csv.DictReader(f))
+
+
+def write_csv(path, rows):
+    fields = ["id", "text", "video", "pose", "landmarks", "frames"]
+    for row in rows:
+        fields += [k for k in row if k not in fields]
+    temp = path.with_suffix(".tmp")
+    with open(temp, "w", newline="", encoding="utf-8-sig") as f:
+        writer = csv.DictWriter(f, fieldnames=fields)
+        writer.writeheader()
+        writer.writerows(rows)
+    os.replace(temp, path)
+
+
+def main():
+    parser = argparse.ArgumentParser(description="Sign language video to pose.")
+    parser.add_argument("--device", choices=["cpu", "cuda"], default="cpu")
+    parser.add_argument("--overwrite", action="store_true")
     args = parser.parse_args()
 
-    if not args.annotations.is_file():
-        print(f"ERROR: annotations CSV not found: {args.annotations}", file=sys.stderr)
-        return 1
+    video_dir = ROOT / "videos"
+    videos = sorted(p for p in video_dir.rglob("*")
+                    if p.suffix.lower() in EXTENSIONS)
+    if not videos:
+        raise SystemExit(f"No videos found in {video_dir}")
+    if len({v.stem for v in videos}) != len(videos):
+        raise SystemExit("Two videos have the same name. Give each a unique ID first.")
 
-    if shutil.which("video_to_pose") is None:
-        print(
-            "ERROR: 'video_to_pose' command not found.\n"
-            "Install the dependencies and ensure the Python Scripts directory is on PATH:\n"
-            "  pip install -U pose-format[mediapipe] opencv-python",
-            file=sys.stderr,
-        )
-        return 1
+    (ROOT / "poses").mkdir(exist_ok=True)
+    (ROOT / "landmarks").mkdir(exist_ok=True)
+    labels = {r["id"]: r.get("text", "") for r in read_csv(video_dir / "video_ids.csv")}
+    csv_path = ROOT / "dataset.csv"
+    rows = {r["id"]: r for r in read_csv(csv_path) if r.get("id")}
 
-    poses_dir = args.output / "poses"
-    poses_dir.mkdir(parents=True, exist_ok=True)
-    args.output.mkdir(parents=True, exist_ok=True)
+    model = None
+    failed = []
+    for number, video in enumerate(videos, 1):
+        vid = video.stem
+        pose_path = ROOT / "poses" / f"{vid}.pose"
+        npy_path = ROOT / "landmarks" / f"{vid}.npy"
+        row = rows.get(vid, {"id": vid})
+        row["text"] = labels.get(vid) or row.get("text", "")
 
-    with args.annotations.open("r", encoding="utf-8-sig", newline="") as f:
-        reader = csv.DictReader(f)
-        required = {"video_file", "text"}
-        if not reader.fieldnames or not required.issubset(reader.fieldnames):
-            print(
-                "ERROR: annotations CSV must contain these columns: video_file,text",
-                file=sys.stderr,
-            )
-            return 1
-        annotations = list(reader)
+        if args.overwrite or not (pose_path.exists() and npy_path.exists()):
+            print(f"[{number}/{len(videos)}] {video.name}")
+            try:
+                if model is None:  # downloads the model on first use
+                    model = Wholebody(to_openpose=False, mode="balanced",
+                                      backend="onnxruntime", device=args.device)
+                points, conf, fps, (width, height) = extract(video, model)
+                features = normalize(points, conf)
+                body = NumPyPoseBody(fps=fps, data=points[:, None],
+                                     confidence=conf[:, None])
+                temp = pose_path.with_suffix(".tmp")
+                with open(temp, "wb") as f:
+                    Pose(make_header(width, height), body).write(f)
+                os.replace(temp, pose_path)
+                np.save(npy_path, features)
+            except Exception as error:
+                print(f"  FAILED: {error}")
+                failed.append(video.name)
+                continue
 
-    if not annotations:
-        print("ERROR: annotations CSV has no data rows.", file=sys.stderr)
-        return 1
+        row.update(video=video.relative_to(ROOT).as_posix(),
+                   pose=pose_path.relative_to(ROOT).as_posix(),
+                   landmarks=npy_path.relative_to(ROOT).as_posix(),
+                   frames=len(np.load(npy_path, mmap_mode="r")))
+        rows[vid] = row
+        write_csv(csv_path, list(rows.values()))
 
-    # Generate stable UIDs. Repeated video IDs receive sequence numbers.
-    sequence_by_video: dict[str, int] = {}
-    output_rows: list[dict[str, str]] = []
-
-    for row_number, annotation in enumerate(annotations, start=2):
-        raw_video = (annotation.get("video_file") or "").strip()
-        text = (annotation.get("text") or "").strip()
-
-        if not raw_video or not text:
-            print(f"[SKIP] CSV row {row_number}: video_file or text is empty.")
-            continue
-
-        video_path = Path(raw_video)
-        if not video_path.is_absolute():
-            video_path = (args.annotations.parent / video_path).resolve()
-
-        if not video_path.is_file():
-            print(f"[SKIP] Video not found on row {row_number}: {video_path}")
-            continue
-        if video_path.suffix.lower() not in VIDEO_EXTENSIONS:
-            print(f"[SKIP] Unsupported video extension: {video_path}")
-            continue
-
-        # Use an optional video_id column if supplied; otherwise use the filename stem.
-        video_id = (annotation.get("video_id") or video_path.stem).strip()
-        sequence_by_video[video_id] = sequence_by_video.get(video_id, 0) + 1
-        sequence = sequence_by_video[video_id]
-
-        # An optional uid column can preserve IDs from an existing annotation file.
-        uid = (annotation.get("uid") or "").strip() or f"{video_id}-{sequence}"
-
-        pose_path = poses_dir / f"{uid}.pose"
-
-        try:
-            fps, duration = get_video_metadata(video_path)
-
-            if args.overwrite or not pose_path.exists():
-                print(f"[POSE] {video_path.name} -> {pose_path.name}")
-                extract_pose(video_path, pose_path)
-            else:
-                print(f"[SKIP] Pose already exists: {pose_path.name}")
-            clean_pose(pose_path)
-
-            output_rows.append({
-                "uid": uid,
-                "video_id": video_id,
-                "text": text,
-                "video_file": str(video_path),
-                "pose_file": f"poses/{pose_path.name}",
-                "fps": f"{fps:.3f}",
-                "duration": f"{duration:.3f}",
-                "split": args.split,
-            })
-
-        except Exception as exc:
-            print(f"[ERROR] {video_path.name}: {exc}", file=sys.stderr)
-
-    csv_path = args.output / "dataset.csv"
-    columns = [
-        "uid", "video_id", "text", "video_file",
-        "pose_file", "fps", "duration", "split",
-    ]
-
-    with csv_path.open("w", encoding="utf-8", newline="") as f:
-        writer = csv.DictWriter(f, fieldnames=columns)
-        writer.writeheader()
-        writer.writerows(output_rows)
-
-    print("\nDataset generation finished.")
-    print(f"Successful samples: {len(output_rows)} / {len(annotations)}")
-    print(f"Metadata CSV: {csv_path.resolve()}")
-    print(f"Pose directory: {poses_dir.resolve()}")
-
-    return 0 if output_rows else 2
+    print(f"\nDone. {len(videos) - len(failed)} succeeded, {len(failed)} failed.")
 
 
 if __name__ == "__main__":
-    raise SystemExit(main())
+    main()
